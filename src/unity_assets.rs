@@ -59,12 +59,17 @@ impl StagedGame {
     }
 }
 
-/// Redirect two Starstorm hooks to the equivalent overload in Risk2Mac 1.5.0.
-/// Both inputs are pinned because the string heap offsets are version-specific.
+/// Adapt Starstorm's Spawn hooks on verified legacy builds with one Spawn overload.
 #[cfg(target_os = "macos")]
 pub(super) fn adapt_starstorm_hooks(game: &Path, active: &Path) -> Result<bool> {
     const MOD: &str = "d0d6a547a6a8c9141e6b9dc9371e8de3d5418c14ede2bd5d9dc316a2652f1486";
-    const GAME: &str = "5574c0c14c32139c363bf543205917140e0ff3cde3a5edf8f21d748e86fc025c";
+    // These standalone and Steam assemblies expose only the eight-argument
+    // Spawn. Newer builds expose both overloads and already use Starstorm's
+    // overload-qualified HookGen names.
+    const LEGACY_GAMES: &[&str] = &[
+        "5574c0c14c32139c363bf543205917140e0ff3cde3a5edf8f21d748e86fc025c",
+        "c95b89766d3271744b486b52ddf9deb3a93d42a7ed7b82d144dbbff9e1ddc90a",
+    ];
     const ADAPTED: &str = "923774bd850bef5431d00b840dffbb585e6c21ad0d998d85a08c4297b94d9251";
     const ORIGINAL_MVID: &[u8] = &[
         0x89, 0xd5, 0x9d, 0xdc, 0x59, 0xad, 0x27, 0x4e, 0x96, 0xe6, 0x89, 0x8e, 0x32, 0xb9, 0x2b,
@@ -100,14 +105,12 @@ pub(super) fn adapt_starstorm_hooks(game: &Path, active: &Path) -> Result<bool> 
         return Ok(false);
     }
     let mut bytes = fs::read(&file)?;
-    if format!("{:x}", Sha256::digest(&bytes)) != MOD
-        || format!(
-            "{:x}",
-            Sha256::digest(fs::read(
-                game.join("Contents/Resources/Data/Managed/RoR2.dll"),
-            )?)
-        ) != GAME
-    {
+    if format!("{:x}", Sha256::digest(&bytes)) != MOD {
+        return Ok(false);
+    }
+    let game_assembly = fs::read(game.join("Contents/Resources/Data/Managed/RoR2.dll"))?;
+    let game_digest = format!("{:x}", Sha256::digest(game_assembly));
+    if !LEGACY_GAMES.contains(&game_digest.as_str()) {
         return Ok(false);
     }
     for &(offset, original, replacement) in EDITS {
