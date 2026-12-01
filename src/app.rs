@@ -193,7 +193,10 @@ fn text(lang: Language, ru: &str, en: &str) -> String {
 
 enum Event {
     Catalog(Result<Vec<Package>, String>),
-    Profile(Result<ProfileState, String>),
+    Profile {
+        result: Result<ProfileState, String>,
+        updated: bool,
+    },
     CompatibilityPrepared(ProfileState),
     Launch {
         modded: bool,
@@ -207,6 +210,11 @@ enum Event {
     UpdatePrepared(Result<update::PreparedUpdate, String>),
 }
 
+enum PackageOperation {
+    Install(Package, String),
+    Update(Vec<(String, String)>),
+}
+
 pub struct ManagerApp {
     paths: Paths,
     _lock: File,
@@ -216,6 +224,7 @@ pub struct ManagerApp {
     ui: UiState,
     catalog: Arc<Vec<Package>>,
     profile: ProfileState,
+    mod_updates: Vec<install::ModUpdate>,
     busy: bool,
     status: String,
     error: Option<String>,
@@ -254,6 +263,7 @@ impl ManagerApp {
             ui: UiState::default(),
             catalog: Arc::new(Vec::new()),
             profile,
+            mod_updates: Vec::new(),
             busy: false,
             status: String::new(),
             error: None,
@@ -467,34 +477,18 @@ impl ManagerApp {
                     .find(|p| p.full_name == package)
                     .context("Package not found")?
                     .clone();
-                self.busy = true;
-                self.error = None;
-                self.status = text(
-                    self.language,
-                    "Установка с зависимостями…",
-                    "Installing with dependencies…",
-                );
-                let paths = self.paths.clone();
-                let catalog = self.catalog.clone();
-                let sender = self.sender.clone();
-                let ctx = ctx.clone();
-                std::thread::spawn(move || {
-                    let progress = |message: &str| {
-                        let _ = sender.send(Event::Progress(message.into()));
-                        ctx.request_repaint();
-                    };
-                    let result = install::install(
-                        &pkg,
-                        &version,
-                        &catalog,
-                        &paths.profile,
-                        &paths.cache,
-                        progress,
-                    )
-                    .map_err(|e| format!("{e:#}"));
-                    let _ = sender.send(Event::Profile(result));
-                    ctx.request_repaint();
-                });
+                self.start_package_operation(PackageOperation::Install(pkg, version), ctx);
+            }
+            UiAction::UpdateMod { package, version } => {
+                self.start_package_operation(PackageOperation::Update(vec![(package, version)]), ctx);
+            }
+            UiAction::UpdateAll => {
+                if !self.mod_updates.is_empty() {
+                    let requested = self.mod_updates.iter().map(|item| {
+                        (item.full_name.clone(), item.latest_version.clone())
+                    }).collect();
+                    self.start_package_operation(PackageOperation::Update(requested), ctx);
+                }
             }
             UiAction::Toggle { package, enabled } => {
                 if self.busy {
@@ -533,6 +527,7 @@ impl ManagerApp {
                     return Ok(());
                 }
                 self.profile = install::remove(&self.paths.profile, &package)?;
+                self.refresh_mod_updates();
                 self.status = text(
                     self.language,
                     "Мод удалён из профиля",
@@ -587,6 +582,41 @@ impl ManagerApp {
             }
         }
         Ok(())
+    }
+    fn refresh_mod_updates(&mut self) {
+        self.mod_updates = install::mod_updates(&self.profile, &self.catalog);
+    }
+
+    fn start_package_operation(&mut self, op: PackageOperation, ctx: &egui::Context) {
+        if self.busy {
+            return;
+        }
+        let updated = matches!(op, PackageOperation::Update(_));
+        self.busy = true;
+        self.error = None;
+        self.status = if updated {
+            text(self.language, "Обновление модов и зависимостей…", "Updating mods and dependencies…")
+        } else {
+            text(self.language, "Установка с зависимостями…", "Installing with dependencies…")
+        };
+        let paths = self.paths.clone();
+        let catalog = self.catalog.clone();
+        let sender = self.sender.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let progress = |message: &str| {
+                let _ = sender.send(Event::Progress(message.into()));
+                ctx.request_repaint();
+            };
+            let result = match op {
+                PackageOperation::Install(package, version) =>
+                    install::install(&package, &version, &catalog, &paths.profile, &paths.cache, progress),
+                PackageOperation::Update(requested) =>
+                    install::update_mods(&requested, &catalog, &paths.profile, &paths.cache, progress),
+            }.map_err(|e| format!("{e:#}"));
+            let _ = sender.send(Event::Profile { result, updated });
+            ctx.request_repaint();
+        });
     }
     fn set_update_checks(&mut self, enabled: bool) -> Result<()> {
         let mut settings = self.settings.clone();
@@ -697,26 +727,44 @@ impl eframe::App for ManagerApp {
                                 &format!("{} модов в каталоге", items.len()),
                                 &format!("{} mods in the catalog", items.len()),
                             );
-                            self.catalog = Arc::new(items)
+                            self.catalog = Arc::new(items);
+                            self.refresh_mod_updates();
                         }
                         Err(e) => self.fail(e),
                     }
                 }
-                Event::Profile(result) => {
+                Event::Profile { result, updated } => {
                     self.busy = false;
                     match result {
                         Ok(profile) => {
                             self.profile = profile;
-                            self.status = text(
+                            self.refresh_mod_updates();
+                            self.status = if updated {
+                                if let Some(package) = self.ui.selected_installed_mod()
+                                    && let Some(item) = self.profile.installed.iter().find(|p| p.full_name == package)
+                                {
+                                    let action = UiAction::SelectPackage {
+                                        package: item.full_name.clone(),
+                                        version: item.version.clone(),
+                                    };
+                                    if let Err(error) = self.action(action, ctx) {
+                                        self.paths.log(&format!("{error:#}"));
+                                    }
+                                }
+                                text(self.language, "Моды обновлены", "Mods updated")
+                            } else { text(
                                 self.language,
                                 "Установлено. Можно запускать с модами.",
                                 "Installed. Ready to play modded.",
-                            );
+                            ) };
                         }
                         Err(e) => self.fail(e),
                     }
                 }
-                Event::CompatibilityPrepared(profile) => self.profile = profile,
+                Event::CompatibilityPrepared(profile) => {
+                    self.profile = profile;
+                    self.refresh_mod_updates();
+                }
                 Event::Launch { modded, result } => {
                     self.busy = false;
                     match result {
@@ -818,6 +866,7 @@ impl eframe::App for ManagerApp {
             language: self.language,
             catalog: &self.catalog,
             installed: &self.profile.installed,
+            mod_updates: &self.mod_updates,
             game_path: &self.settings.game_path,
             status: &self.status,
             busy: self.busy,

@@ -100,6 +100,56 @@ pub struct InstallPlan {
     pub packages: Vec<PlannedPackage>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ModUpdate {
+    pub full_name: String,
+    pub name: String,
+    pub installed_version: String,
+    pub latest_version: String,
+    pub versions: Vec<String>,
+}
+
+pub fn mod_updates(state: &ProfileState, catalog: &[Package]) -> Vec<ModUpdate> {
+    let installed: BTreeMap<_, _> = state
+        .installed
+        .iter()
+        .map(|package| (package.full_name.as_str(), package))
+        .collect();
+    let mut updates = Vec::new();
+    for package in catalog {
+        let Some(current) = installed.get(package.full_name.as_str()) else {
+            continue;
+        };
+        if package.full_name == PROVIDED_RUNTIME {
+            continue;
+        }
+        let Ok(current_version) = Version::parse(&current.version) else {
+            continue;
+        };
+        let mut versions: Vec<_> = package
+            .versions
+            .iter()
+            .filter(|release| release.is_active && compat::can_adapt(&package.full_name, &release.version_number))
+            .filter_map(|release| Version::parse(&release.version_number).ok())
+            .filter(|version| *version > current_version)
+            .collect();
+        versions.sort_unstable_by(|a, b| b.cmp(a));
+        versions.dedup();
+        let versions: Vec<_> = versions.iter().map(Version::to_string).collect();
+        if let Some(latest) = versions.first() {
+            updates.push(ModUpdate {
+                full_name: package.full_name.clone(),
+                name: package.name.clone(),
+                installed_version: current.version.clone(),
+                latest_version: latest.clone(),
+                versions,
+            });
+        }
+    }
+    updates.sort_by_cached_key(|package| package.name.to_lowercase());
+    updates
+}
+
 pub fn dependency(reference: &str) -> Result<(String, Version)> {
     let (name, version) = reference
         .rsplit_once('-')
@@ -116,45 +166,56 @@ pub fn dependency(reference: &str) -> Result<(String, Version)> {
 
 /// The selected version is pinned. Dependency strings are minimum versions;
 /// an already installed newer version is retained instead of downgraded.
-pub fn plan_install(
+#[cfg(test)]
+fn plan_install(
     package: &Package,
     version: &str,
     catalog: &[Package],
     profile: &Path,
 ) -> Result<InstallPlan> {
     let state = ProfileState::load(profile)?;
-    let catalog: BTreeMap<&str, &Package> =
-        catalog.iter().map(|p| (p.full_name.as_str(), p)).collect();
+    let root = select_release(package, version)?;
+    plan_selected([root], catalog, &state)
+}
+
+fn select_release(package: &Package, version: &str) -> Result<PlannedPackage> {
     let root_version = package
         .version(version)
-        .context("Selected version is unavailable")?;
+        .with_context(|| format!("{} {version} is unavailable", package.name))?;
     anyhow::ensure!(
         compat::can_adapt(&package.full_name, version),
         "{} {version} has no verified macOS adapter",
         package.name
     );
-    let pinned = Version::parse(version)?;
+    Ok(PlannedPackage { package: package.clone(), version: root_version.clone() })
+}
+
+fn plan_selected(
+    roots: impl IntoIterator<Item = PlannedPackage>,
+    catalog: &[Package],
+    state: &ProfileState,
+) -> Result<InstallPlan> {
+    let catalog: BTreeMap<&str, &Package> =
+        catalog.iter().map(|p| (p.full_name.as_str(), p)).collect();
     let existing: BTreeMap<&str, &InstalledMod> = state
         .installed
         .iter()
         .map(|p| (p.full_name.as_str(), p))
         .collect();
-    let mut selected: BTreeMap<String, PlannedPackage> = BTreeMap::new();
-    selected.insert(
-        package.full_name.clone(),
-        PlannedPackage {
-            package: package.clone(),
-            version: root_version.clone(),
-        },
-    );
-    let mut requirements: BTreeMap<String, Version> = BTreeMap::new();
-    let mut queue: VecDeque<String> = VecDeque::from([package.full_name.clone()]);
+    let mut selected: BTreeMap<String, PlannedPackage> =
+        roots.into_iter().map(|root| (root.package.full_name.clone(), root)).collect();
+    let pinned: BTreeMap<_, _> = selected
+        .iter()
+        .map(|(name, root)| Ok((name.clone(), Version::parse(&root.version.version_number)?)))
+        .collect::<Result<_>>()?;
+    let mut existing_requirements: BTreeMap<String, Version> = BTreeMap::new();
+    let mut queue: VecDeque<String> = selected.keys().cloned().collect();
     // Existing enabled mods constrain a version change, so an update cannot
     // silently leave another enabled package with an unsatisfied dependency.
     for installed in state
         .installed
         .iter()
-        .filter(|p| p.enabled && p.full_name != package.full_name)
+        .filter(|p| p.enabled && !pinned.contains_key(&p.full_name))
     {
         for dep in &installed.dependencies {
             let (name, minimum) = dependency(dep)?;
@@ -164,12 +225,23 @@ pub fn plan_install(
             if state.disabled_dependency_overrides.contains(&name) {
                 continue;
             }
-            requirements
+            existing_requirements
                 .entry(name)
                 .and_modify(|v| *v = v.clone().max(minimum.clone()))
                 .or_insert(minimum);
         }
     }
+    for (name, version) in &pinned {
+        if let Some(minimum) = existing_requirements.get(name)
+            && version < minimum
+        {
+            bail!("{name} {minimum} is required by an enabled mod; selected version is {version}");
+        }
+    }
+
+    // Constraints from unrelated mods only affect packages in this plan.
+    // An obsolete catalog entry should never prevent an independent update.
+    let mut requirements: BTreeMap<String, Version> = BTreeMap::new();
     let mut iterations = 0;
     loop {
         while let Some(name) = queue.pop_front() {
@@ -185,7 +257,12 @@ pub fn plan_install(
                 continue;
             }
             for dep in package_dependencies(&name, &current.version) {
-                let (name, minimum) = dependency(&dep)?;
+                let (name, mut minimum) = dependency(&dep)?;
+                if let Some(existing) = existing_requirements.get(&name)
+                    && *existing > minimum
+                {
+                    minimum = existing.clone();
+                }
                 requirements
                     .entry(name)
                     .and_modify(|v| *v = v.clone().max(minimum.clone()))
@@ -194,12 +271,14 @@ pub fn plan_install(
         }
         let mut changed = false;
         for (name, minimum) in &requirements {
-            if name == &package.full_name && &pinned < minimum {
+            if let Some(version) = pinned.get(name)
+                && version < minimum
+            {
                 bail!(
-                    "{} {} is required by an enabled mod; selected version is {}",
+                    "{} {} is required by a package in this plan; selected version is {}",
                     name,
                     minimum,
-                    pinned
+                    version
                 );
             }
             if selected.get(name).is_some_and(|p| {
@@ -377,9 +456,52 @@ fn install_packages(
     progress: impl Fn(&str),
     mark_root_explicit: bool,
 ) -> Result<ProfileState> {
-    fs::create_dir_all(profile)?;
-    let plan = plan_install(package, version, catalog, profile)?;
-    let mut state = ProfileState::load(profile)?;
+    let state = ProfileState::load(profile)?;
+    let root = select_release(package, version)?;
+    let plan = plan_selected([root], catalog, &state)?;
+    apply_plan(plan, state, profile, cache, progress, InstallMode::Install {
+        explicit_root: mark_root_explicit.then_some(package.full_name.as_str()),
+    })
+}
+
+pub fn update_mods(
+    requested: &[(String, String)],
+    catalog: &[Package],
+    profile: &Path,
+    cache: &Path,
+    progress: impl Fn(&str),
+) -> Result<ProfileState> {
+    let state = ProfileState::load(profile)?;
+    anyhow::ensure!(!requested.is_empty(), "No mods selected for updating");
+    let mut roots = Vec::new();
+    for (name, version) in requested {
+        let current = state.installed.iter().find(|item| item.full_name == *name)
+            .with_context(|| format!("{name} is no longer installed"))?;
+        anyhow::ensure!(name != PROVIDED_RUNTIME, "BepInEx is supplied by the macOS runtime");
+        anyhow::ensure!(Version::parse(version)? > Version::parse(&current.version)?,
+                        "{name} {version} is not newer than the installed version");
+        let package = catalog.iter().find(|item| item.full_name == *name)
+            .with_context(|| format!("{name} is no longer in the catalog"))?;
+        roots.push(select_release(package, version)?);
+    }
+    let plan = plan_selected(roots, catalog, &state)?;
+    apply_plan(plan, state, profile, cache, progress, InstallMode::Update)
+}
+
+#[derive(Clone, Copy)]
+enum InstallMode<'a> {
+    Install { explicit_root: Option<&'a str> },
+    Update,
+}
+
+fn apply_plan(
+    plan: InstallPlan,
+    mut state: ProfileState,
+    profile: &Path,
+    cache: &Path,
+    progress: impl Fn(&str),
+    mode: InstallMode<'_>,
+) -> Result<ProfileState> {
     let packages = profile.join("packages");
     fs::create_dir_all(&packages)?;
     for item in &plan.packages {
@@ -412,17 +534,23 @@ fn install_packages(
                 macos_adapter = Some(compat::ADAPTER.into());
             }
         }
-        let explicit = (mark_root_explicit && item.package.full_name == package.full_name)
-            || state
-                .installed
-                .iter()
-                .any(|p| p.full_name == item.package.full_name && p.explicit);
+        let previous = state.installed.iter().find(|p| p.full_name == item.package.full_name);
+        let (enabled, explicit) = match mode {
+            InstallMode::Install { explicit_root } => (
+                true,
+                explicit_root == Some(item.package.full_name.as_str()) || previous.is_some_and(|p| p.explicit),
+            ),
+            InstallMode::Update => (
+                previous.is_some_and(|p| p.enabled),
+                previous.is_some_and(|p| p.explicit),
+            ),
+        };
         let installed = InstalledMod {
             full_name: item.package.full_name.clone(),
             name: item.package.name.clone(),
             owner: item.package.owner.clone(),
             version: item.version.version_number.clone(),
-            enabled: true,
+            enabled,
             explicit,
             description: item.version.description.clone(),
             icon: item.version.icon.clone(),
@@ -432,8 +560,13 @@ fn install_packages(
         state
             .installed
             .retain(|p| p.full_name != installed.full_name);
-        state.disabled_dependency_overrides.remove(&installed.full_name);
+        if enabled {
+            state.disabled_dependency_overrides.remove(&installed.full_name);
+        }
         state.installed.push(installed);
+    }
+    if matches!(mode, InstallMode::Update) {
+        enable_update_dependencies(&mut state)?;
     }
     state
         .installed
@@ -441,6 +574,32 @@ fn install_packages(
     validate_enabled_dependencies(&state)?;
     state.save(profile)?;
     Ok(state)
+}
+
+fn enable_update_dependencies(state: &mut ProfileState) -> Result<()> {
+    // Keep existing switches and intentional overrides. Activate the graph
+    // newly required by enabled mods, including newly installed dependencies.
+    let indexes: BTreeMap<_, _> = state.installed.iter().enumerate()
+        .map(|(index, package)| (package.full_name.clone(), index))
+        .collect();
+    let mut pending: VecDeque<_> = state.installed.iter().enumerate()
+        .filter_map(|(index, package)| package.enabled.then_some(index)).collect();
+    while let Some(index) = pending.pop_front() {
+        let dependencies = state.installed[index].dependencies.clone();
+        for reference in dependencies {
+            let (name, _) = dependency(&reference)?;
+            if state.disabled_dependency_overrides.contains(&name) {
+                continue;
+            }
+            if let Some(&dependency_index) = indexes.get(&name)
+                && !state.installed[dependency_index].enabled
+            {
+                state.installed[dependency_index].enabled = true;
+                pending.push_back(dependency_index);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Backfill the Mac-specific dependency in profiles created by earlier releases.
@@ -1100,6 +1259,93 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn update_offers_use_newer_compatible_versions() {
+        let mut items = package("Items", &[("2.9.9", &[]), ("2.10.0", &[]), ("3.0.0", &[])]);
+        items.versions[2].is_active = false;
+        let mut compatibility_pack = package("Pack", &[("1.50.0", &[]), ("1.50.1", &[])]);
+        compatibility_pack.full_name = compat::PACK.into();
+        let mut runtime = package("Runtime", &[("5.4.2122", &[])]);
+        runtime.full_name = PROVIDED_RUNTIME.into();
+        let state = ProfileState {
+            installed: [
+                ("Test-Items", "2.9.0"),
+                (compat::PACK, "1.50.0"),
+                (PROVIDED_RUNTIME, "5.4.2121"),
+            ].map(|(full_name, version)| InstalledMod {
+                full_name: full_name.into(),
+                version: version.into(),
+                ..Default::default()
+            }).into(),
+            ..Default::default()
+        };
+        let updates = mod_updates(&state, &[items, compatibility_pack, runtime]);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].versions, ["2.10.0", "2.9.9"]);
+        assert_eq!(updates[0].installed_version, "2.9.0");
+    }
+
+    #[test]
+    fn bulk_updates_are_one_transaction_and_preserve_switches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let a = package("A", &[("2.0.0", &[])]);
+        let b = package("B", &[("2.0.0", &["Test-C-1.0.0"]), ("3.0.0", &["Test-A-3.0.0"])]);
+        let c = package("C", &[("1.0.0", &[])]);
+        let state = ProfileState {
+            installed: vec![
+                InstalledMod {
+                    full_name: "Test-A".into(),
+                    version: "1.0.0".into(),
+                    enabled: false,
+                    explicit: true,
+                    ..Default::default()
+                },
+                InstalledMod {
+                    full_name: "Test-B".into(),
+                    version: "1.0.0".into(),
+                    enabled: true,
+                    explicit: true,
+                    ..Default::default()
+                },
+                InstalledMod {
+                    full_name: "Test-Unrelated".into(),
+                    version: "1.0.0".into(),
+                    enabled: true,
+                    dependencies: vec!["Test-Unlisted-1.0.0".into()],
+                    ..Default::default()
+                },
+                InstalledMod {
+                    full_name: "Test-Unlisted".into(),
+                    version: "1.0.0".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        state.save(path).unwrap();
+        let original = fs::read(path.join("profile.json")).unwrap();
+        let catalog = [a, b, c];
+        let conflicting = [("Test-A".into(), "2.0.0".into()), ("Test-B".into(), "3.0.0".into())];
+        assert!(update_mods(&conflicting, &catalog, path, path, |_| {}).is_err());
+        assert_eq!(fs::read(path.join("profile.json")).unwrap(), original);
+        for release in ["Test-A-2.0.0", "Test-B-2.0.0", "Test-C-1.0.0"] {
+            let ready = path.join("packages").join(release);
+            fs::create_dir_all(&ready).unwrap();
+            fs::write(ready.join(".r2mml-complete"), release).unwrap();
+        }
+        let selected = [("Test-A".into(), "2.0.0".into()), ("Test-B".into(), "2.0.0".into())];
+        let after = update_mods(&selected, &catalog, path, path, |_| {}).unwrap();
+        let result: BTreeMap<_, _> = after.installed.iter()
+            .map(|p| (p.full_name.as_str(), (p.version.as_str(), p.enabled, p.explicit)))
+            .collect();
+        assert_eq!(result["Test-A"], ("2.0.0", false, true));
+        assert_eq!(result["Test-B"], ("2.0.0", true, true));
+        assert_eq!(result["Test-C"], ("1.0.0", true, false));
+        assert_eq!(result["Test-Unlisted"], ("1.0.0", true, false));
     }
 
     #[test]

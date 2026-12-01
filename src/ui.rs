@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use eframe::egui::{self, Color32, FontId, RichText, Stroke, Vec2};
 
 use crate::catalog::Package;
-use crate::install::InstalledMod;
+use crate::install::{InstalledMod, ModUpdate};
 use crate::launch::RUNTIME_VERSION;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -24,6 +24,7 @@ pub struct UiData<'a> {
     pub language: Language,
     pub catalog: &'a [Package],
     pub installed: &'a [InstalledMod],
+    pub mod_updates: &'a [ModUpdate],
     pub game_path: &'a str,
     pub status: &'a str,
     pub busy: bool,
@@ -40,6 +41,8 @@ pub struct UiData<'a> {
 pub enum UiAction {
     Refresh,
     Install { package: String, version: String },
+    UpdateMod { package: String, version: String },
+    UpdateAll,
     Toggle { package: String, enabled: bool },
     Disable { package: String, mode: crate::install::DisableMode },
     Remove { package: String },
@@ -74,6 +77,13 @@ enum DetailsTab {
     Dependencies,
 }
 
+#[derive(Clone)]
+struct VersionDialog {
+    package: String,
+    version: String,
+    updating: bool,
+}
+
 pub struct UiState {
     page: Page,
     search: String,
@@ -81,7 +91,9 @@ pub struct UiState {
     category: String,
     selected: Option<String>,
     details_tab: DetailsTab,
-    download: Option<(String, String)>,
+    download: Option<VersionDialog>,
+    confirm_mod_updates: bool,
+    dismissed_mod_updates: Vec<(String, String, String)>,
     remove: Option<String>,
     disable: Option<(String, Vec<String>)>,
     modded_launch_error: Option<String>,
@@ -106,6 +118,8 @@ impl Default for UiState {
             selected: None,
             details_tab: DetailsTab::Overview,
             download: None,
+            confirm_mod_updates: false,
+            dismissed_mod_updates: Vec::new(),
             remove: None,
             disable: None,
             modded_launch_error: None,
@@ -125,6 +139,14 @@ impl Default for UiState {
 const BLUE: Color32 = Color32::from_rgb(0, 122, 255);
 
 impl UiState {
+    pub fn selected_installed_mod(&self) -> Option<&str> {
+        if self.page == Page::Installed {
+            self.selected.as_deref()
+        } else {
+            None
+        }
+    }
+
     fn change_page(&mut self, page: Page) {
         if self.page == page {
             return;
@@ -133,6 +155,7 @@ impl UiState {
         self.selected = None;
         self.details_tab = DetailsTab::Overview;
         self.download = None;
+        self.confirm_mod_updates = false;
         self.remove = None;
         self.disable = None;
         if page != Page::Settings {
@@ -145,12 +168,14 @@ impl UiState {
 
     pub fn confirm_disable(&mut self, package: String, affected: Vec<String>) {
         self.download = None;
+        self.confirm_mod_updates = false;
         self.remove = None;
         self.disable = Some((package, affected));
     }
 
     pub fn show_modded_launch_error(&mut self, log: String) {
         self.download = None;
+        self.confirm_mod_updates = false;
         self.remove = None;
         self.disable = None;
         self.modded_launch_error = Some(log);
@@ -211,7 +236,11 @@ impl UiState {
                 if download {
                     self.download = package
                         .latest()
-                        .map(|version| (package.full_name.clone(), version.version_number.clone()));
+                        .map(|version| VersionDialog {
+                            package: package.full_name.clone(),
+                            version: version.version_number.clone(),
+                            updating: false,
+                        });
                 }
                 self.preview_selection = None;
             }
@@ -400,10 +429,12 @@ impl UiState {
                 Page::Installed | Page::Online => self.library(ui, &data, &mut actions),
             });
         self.download_dialog(ctx, &data, &mut actions);
+        self.mod_updates_dialog(ctx, &data, &mut actions);
         self.remove_dialog(ctx, &data, &mut actions);
         self.disable_dialog(ctx, &data, &mut actions);
         self.modded_launch_error_dialog(ctx, lang, &mut actions);
         if self.download.is_none()
+            && !self.confirm_mod_updates
             && self.remove.is_none()
             && self.disable.is_none()
             && self.modded_launch_error.is_none()
@@ -490,6 +521,9 @@ impl UiState {
             .weak(),
         );
         ui.add_space(15.0);
+        if !online {
+            self.mod_update_banner(ui, data);
+        }
         ui.add(
             egui::TextEdit::singleline(&mut self.search)
                 .hint_text(lang.text("Search mods, authors…", "Поиск модов, авторов…"))
@@ -630,6 +664,7 @@ impl UiState {
                                 None
                             },
                             None,
+                            false,
                             data.busy,
                             lang,
                         )
@@ -695,7 +730,8 @@ impl UiState {
                 .show_rows(ui, 82.0, installed.len(), |ui, range| {
                     for index in range {
                         let item = installed[index];
-                        let (selected, toggle) = package_row(
+                        let update = data.mod_updates.iter().find(|update| update.full_name == item.full_name);
+                        let (selected, toggle, update_clicked) = package_row(
                             ui,
                             &item.full_name,
                             &item.name,
@@ -716,6 +752,7 @@ impl UiState {
                                 Some(lang.text("Dependency", "Зависимость"))
                             },
                             Some(item.enabled),
+                            update.is_some(),
                             data.busy,
                             lang,
                         );
@@ -723,6 +760,13 @@ impl UiState {
                             actions.push(UiAction::Toggle {
                                 package: item.full_name.clone(),
                                 enabled,
+                            });
+                        }
+                        if let Some(update) = update.filter(|_| update_clicked) {
+                            self.download = Some(VersionDialog {
+                                package: update.full_name.clone(),
+                                version: update.latest_version.clone(),
+                                updating: true,
                             });
                         }
                         if selected {
@@ -736,6 +780,59 @@ impl UiState {
                     }
                 });
         }
+    }
+
+    fn mod_update_banner(&mut self, ui: &mut egui::Ui, data: &UiData<'_>) {
+        let unchanged = self.dismissed_mod_updates.len() == data.mod_updates.len()
+            && self.dismissed_mod_updates.iter().zip(data.mod_updates).all(
+                |((package, current, latest), update)| {
+                    package == &update.full_name
+                        && current == &update.installed_version
+                        && latest == &update.latest_version
+                },
+            );
+        if unchanged {
+            return;
+        }
+        self.dismissed_mod_updates.clear();
+        if data.mod_updates.is_empty() {
+            return;
+        }
+        let lang = data.language;
+        egui::Frame::new()
+            .fill(BLUE.gamma_multiply(if ui.visuals().dark_mode { 0.21 } else { 0.12 }))
+            .corner_radius(10)
+            .inner_margin(10)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let (icon, _) = ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::hover());
+                    cloud_update_icon(ui.painter(), icon.center(), ui.visuals().text_color());
+                    ui.label(RichText::new(format!(
+                        "{} ({})",
+                        lang.text("Mod updates available", "Доступны обновления модов"),
+                        data.mod_updates.len(),
+                    )).strong());
+                    if ui.add_enabled(
+                        !data.busy,
+                        egui::Button::new(lang.text("Update all", "Обновить все")),
+                    ).clicked() {
+                        self.confirm_mod_updates = true;
+                    }
+                    let dismiss_label = lang.text("Dismiss update banner", "Скрыть уведомление об обновлениях");
+                    let dismiss = ui.button("×").on_hover_text(dismiss_label);
+                    dismiss.widget_info(|| egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button, true, dismiss_label,
+                    ));
+                    if dismiss.clicked() {
+                        self.dismissed_mod_updates = data.mod_updates.iter().map(|update| (
+                            update.full_name.clone(),
+                            update.installed_version.clone(),
+                            update.latest_version.clone(),
+                        )).collect();
+                    }
+                });
+            });
+        ui.add_space(4.0);
     }
 
     fn select(&mut self, package: &Package, actions: &mut Vec<UiAction>) {
@@ -884,8 +981,11 @@ impl UiState {
                             )
                             .clicked()
                         {
-                            self.download =
-                                Some((package.full_name.clone(), version.version_number.clone()));
+                            self.download = Some(VersionDialog {
+                                package: package.full_name.clone(),
+                                version: version.version_number.clone(),
+                                updating: false,
+                            });
                         }
                     }
                     if ui.link("Thunderstore ↗").clicked() {
@@ -1118,24 +1218,48 @@ impl UiState {
         data: &UiData<'_>,
         actions: &mut Vec<UiAction>,
     ) {
-        let Some((package_name, mut selected_version)) = self.download.clone() else {
+        let Some(mut selection) = self.download.take() else {
             return;
         };
-        let Some(package) = data.catalog.iter().find(|p| p.full_name == package_name) else {
-            self.download = None;
+        let Some(package) = data.catalog.iter().find(|p| p.full_name == selection.package) else {
             return;
+        };
+        let update = if selection.updating {
+            let Some(update) = data.mod_updates.iter().find(|entry| entry.full_name == selection.package) else {
+                return;
+            };
+            if !update.versions.contains(&selection.version) {
+                selection.version.clone_from(&update.latest_version);
+            }
+            Some(update)
+        } else {
+            None
+        };
+        let versions: Vec<&str> = match update {
+            Some(entry) => entry.versions.iter().map(String::as_str).collect(),
+            None => package.versions.iter().filter(|v| v.is_active).map(|v| v.version_number.as_str()).collect(),
         };
         let lang = data.language;
         let mut close = false;
         let modal =
             egui::Modal::new(egui::Id::new("download_modal")).show(ctx, |ui| {
                 ui.set_width(440.0);
-                ui.heading(lang.text("Add to your collection", "Добавить в коллекцию"));
+                ui.heading(if selection.updating {
+                    lang.text("Update mod", "Обновление мода")
+                } else {
+                    lang.text("Add to your collection", "Добавить в коллекцию")
+                });
                 ui.label(
                     RichText::new(package.name.replace('_', " "))
                         .size(19.0)
                         .strong(),
                 );
+                if let Some(entry) = update {
+                    ui.label(RichText::new(format!(
+                        "{} -> {}",
+                        entry.installed_version, selection.version
+                    )).strong());
+                }
                 ui.label(
                     RichText::new(lang.text(
                         "Choose a version. R2MML will include its required dependencies.",
@@ -1146,31 +1270,24 @@ impl UiState {
                 ui.add_space(16.0);
                 egui::ComboBox::from_id_salt("download_version")
                     .width(200.0)
-                    .selected_text(&selected_version)
+                    .selected_text(&selection.version)
                     .show_ui(ui, |ui| {
-                        for version in &package.versions {
-                            if version.is_active {
-                                ui.selectable_value(
-                                    &mut selected_version,
-                                    version.version_number.clone(),
-                                    &version.version_number,
-                                );
-                            }
+                        for version in &versions {
+                            ui.selectable_value(&mut selection.version, (*version).to_owned(), *version);
                         }
                     });
                 if let Some(version) = package
                     .versions
                     .iter()
-                    .find(|v| v.version_number == selected_version)
+                    .find(|v| v.version_number == selection.version)
                 {
-                    let latest = package
-                        .latest()
-                        .is_some_and(|v| v.version_number == selected_version);
+                    let latest = package.latest().is_some_and(|v| v.version_number == selection.version);
                     if latest {
-                        ui.colored_label(
-                            Color32::from_rgb(45, 160, 95),
-                            lang.text("Latest version", "Последняя версия"),
-                        );
+                        ui.colored_label(Color32::from_rgb(45, 160, 95),
+                            lang.text("Latest version", "Последняя версия"));
+                    } else if update.is_some_and(|entry| entry.latest_version == selection.version) {
+                        ui.colored_label(Color32::from_rgb(45, 160, 95),
+                            lang.text("Latest compatible version", "Последняя совместимая версия"));
                     }
                     ui.label(format!(
                         "{} · {} {}",
@@ -1183,21 +1300,25 @@ impl UiState {
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
-                            !data.busy,
+                            !data.busy && versions.contains(&selection.version.as_str()),
                             egui::Button::new(
-                                RichText::new(lang.text(
-                                    "Install with dependencies",
-                                    "Установить с зависимостями",
-                                ))
+                                RichText::new(if selection.updating {
+                                    lang.text("Update with dependencies", "Обновить с зависимостями")
+                                } else {
+                                    lang.text("Install with dependencies", "Установить с зависимостями")
+                                })
                                 .color(Color32::WHITE),
                             )
                             .fill(BLUE),
                         )
                         .clicked()
                     {
-                        actions.push(UiAction::Install {
-                            package: package_name.clone(),
-                            version: selected_version.clone(),
+                        let package = selection.package.clone();
+                        let version = selection.version.clone();
+                        actions.push(if selection.updating {
+                            UiAction::UpdateMod { package, version }
+                        } else {
+                            UiAction::Install { package, version }
                         });
                         close = true;
                     }
@@ -1209,8 +1330,73 @@ impl UiState {
         self.download = if close || modal.should_close() {
             None
         } else {
-            Some((package_name, selected_version))
+            Some(selection)
         };
+    }
+
+    fn mod_updates_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        data: &UiData<'_>,
+        actions: &mut Vec<UiAction>,
+    ) {
+        if !self.confirm_mod_updates || data.mod_updates.is_empty() {
+            self.confirm_mod_updates = false;
+            return;
+        }
+        let lang = data.language;
+        let width = (ctx.content_rect().width() - 64.0).clamp(260.0, 520.0);
+        let list_height = (ctx.content_rect().height() - 220.0).clamp(80.0, 340.0);
+        let modal = egui::Modal::new(egui::Id::new("mod_updates_modal")).show(ctx, |ui| {
+            ui.set_width(width);
+            ui.heading(format!(
+                "{} ({})",
+                lang.text("Update all mods?", "Обновить все моды?"),
+                data.mod_updates.len(),
+            ));
+            ui.label(RichText::new(lang.text(
+                "Required dependencies will also be installed.",
+                "Необходимые зависимости тоже будут установлены.",
+            )).weak());
+            egui::ScrollArea::vertical()
+                .id_salt("pending_mod_updates")
+                .max_height(list_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for entry in data.mod_updates {
+                        ui.horizontal(|ui| {
+                            let icon = data.installed.iter()
+                                .find(|item| item.full_name == entry.full_name)
+                                .map_or("", |item| item.icon.as_str());
+                            mod_icon(ui, icon, &entry.name, 32.0);
+                            ui.vertical(|ui| {
+                                ui.add(egui::Label::new(RichText::new(entry.name.replace('_', " ")).strong())
+                                    .truncate())
+                                    .on_hover_text(&entry.full_name);
+                                ui.label(RichText::new(format!(
+                                    "{} -> {}", entry.installed_version, entry.latest_version,
+                                )).small().weak());
+                            });
+                        });
+                        ui.separator();
+                    }
+                });
+            ui.horizontal(|ui| {
+                if ui.add_enabled(
+                    !data.busy,
+                    egui::Button::new(RichText::new(lang.text("Update all", "Обновить все"))
+                        .color(Color32::WHITE))
+                        .fill(BLUE),
+                ).clicked() {
+                    actions.push(UiAction::UpdateAll);
+                    return true;
+                }
+                ui.button(lang.text("Cancel", "Отмена")).clicked()
+            }).inner
+        });
+        if modal.inner || modal.should_close() {
+            self.confirm_mod_updates = false;
+        }
     }
 
     fn disable_dialog(
@@ -1745,11 +1931,13 @@ fn package_row(
     selected: bool,
     badge: Option<&str>,
     enabled: Option<bool>,
+    can_update: bool,
     busy: bool,
     lang: Language,
-) -> (bool, Option<bool>) {
+) -> (bool, Option<bool>, bool) {
     let mut toggle = None;
-    let mut switch_rect = None;
+    let mut update_clicked = false;
+    let mut accessory_left = None;
     let selected_fill = BLUE.gamma_multiply(if ui.visuals().dark_mode { 0.19 } else { 0.10 });
     let normal_fill = if ui.visuals().dark_mode {
         Color32::from_rgb(29, 31, 37)
@@ -1779,11 +1967,9 @@ fn package_row(
                     ui.set_min_width((ui.available_width() - 2.0).max(100.0));
                     ui.horizontal(|ui| {
                         mod_icon(ui, icon, name, 44.0);
-                        let reserved = if enabled.is_some() {
-                            34.0 + ui.spacing().item_spacing.x
-                        } else {
-                            0.0
-                        };
+                        let spacing = ui.spacing().item_spacing.x;
+                        let reserved = if enabled.is_some() { 34.0 + spacing } else { 0.0 }
+                            + if can_update { 30.0 + spacing } else { 0.0 };
                         let text_width = (ui.available_width() - reserved).max(0.0);
                         ui.allocate_ui_with_layout(
                             Vec2::new(text_width, 44.0),
@@ -1818,10 +2004,17 @@ fn package_row(
                                 }
                             },
                         );
+                        if can_update {
+                            ui.add_enabled_ui(!busy, |ui| {
+                                let response = mod_update_button(ui, lang);
+                                accessory_left = Some(response.rect.left());
+                                update_clicked = response.clicked();
+                            });
+                        }
                         if let Some(value) = enabled {
                             ui.add_enabled_ui(!busy, |ui| {
                                 let response = toggle_switch(ui, value, lang);
-                                switch_rect = Some(response.rect);
+                                accessory_left.get_or_insert(response.rect.left());
                                 if response.clicked() {
                                     toggle = Some(!value);
                                 }
@@ -1829,11 +2022,11 @@ fn package_row(
                         }
                     });
                 });
-            // A click response over the entire frame would sit above the switch.
-            // Keep the two hit areas separate, including when the switch is disabled.
+            // A click response over the entire frame would cover the trailing
+            // controls, including when they are disabled during a task.
             let mut selection_rect = frame.response.rect;
-            if let Some(rect) = switch_rect {
-                selection_rect.max.x = rect.left() - 2.0;
+            if let Some(left) = accessory_left {
+                selection_rect.max.x = left - 2.0;
             }
             ui.interact(
                 selection_rect,
@@ -1842,7 +2035,41 @@ fn package_row(
             )
         })
         .inner;
-    (response.clicked(), toggle)
+    (response.clicked(), toggle, update_clicked)
+}
+
+fn cloud_update_icon(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    let pos = |x, y| center + Vec2::new(x, y);
+    let stroke = Stroke::new(1.4_f32, color);
+    for curve in [
+        [pos(-4.3, 3.3), pos(-8.0, 3.3), pos(-9.0, -2.0), pos(-4.8, -2.8)],
+        [pos(-4.8, -2.8), pos(-4.4, -7.5), pos(3.0, -8.0), pos(4.0, -3.1)],
+        [pos(4.0, -3.1), pos(8.7, -4.4), pos(9.8, 3.3), pos(4.2, 3.3)],
+    ] {
+        painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+            curve, false, Color32::TRANSPARENT, stroke,
+        ));
+    }
+    painter.line_segment([pos(0.0, -2.0), pos(0.0, 6.0)], stroke);
+    painter.add(egui::Shape::line(vec![pos(-2.8, 3.2), pos(0.0, 6.0), pos(2.8, 3.2)], stroke));
+}
+
+fn mod_update_button(ui: &mut egui::Ui, lang: Language) -> egui::Response {
+    let label = lang.text("An update is available", "Доступно обновление");
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(30.0, 22.0), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label));
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 5.0, ui.visuals().widgets.hovered.bg_fill);
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(rect, 5.0, Stroke::new(1.0_f32, BLUE), egui::StrokeKind::Inside);
+    }
+    cloud_update_icon(ui.painter(), rect.center(), if ui.is_enabled() {
+        BLUE
+    } else {
+        ui.visuals().weak_text_color()
+    });
+    response.on_hover_text(label)
 }
 
 fn toggle_switch(ui: &mut egui::Ui, enabled: bool, lang: Language) -> egui::Response {
@@ -1926,7 +2153,7 @@ mod tests {
             state.configure(ctx);
             egui::CentralPanel::default().show(ctx, |_| {});
             state.disable_dialog(ctx, &UiData {
-                language: lang, catalog: &[], installed: &[], game_path: "", status: "",
+                language: lang, catalog: &[], installed: &[], mod_updates: &[], game_path: "", status: "",
                 busy, progress: None, error: None, readme: None, changelog: None,
                 check_updates: true, available_update: None, update_download: None,
             }, &mut actions);
@@ -1958,6 +2185,7 @@ mod tests {
                             language,
                             catalog: &[],
                             installed: &[],
+                            mod_updates: &[],
                             game_path: "",
                             status: "",
                             busy: false,
@@ -2117,8 +2345,8 @@ mod tests {
         events: Vec<egui::Event>,
         enabled: bool,
         busy: bool,
-    ) -> ((bool, Option<bool>), egui::FullOutput) {
-        let mut action = (false, None);
+    ) -> ((bool, Option<bool>, bool), egui::FullOutput) {
+        let mut action = (false, None, false);
         let output = ctx.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -2132,7 +2360,7 @@ mod tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     action = package_row(
                         ui, "example", "Example", "Author", "1.0.0", "", "Description",
-                        false, None, Some(enabled), busy, Language::En,
+                        false, None, Some(enabled), true, busy, Language::En,
                     );
                 });
             },
@@ -2140,7 +2368,7 @@ mod tests {
         (action, output)
     }
 
-    fn row_click(enabled: bool, busy: bool, switch: bool) -> (bool, Option<bool>) {
+    fn row_click(enabled: bool, busy: bool, control: &str) -> (bool, Option<bool>, bool) {
         let ctx = egui::Context::default();
         row_frame(&ctx, vec![], enabled, busy);
         let (_, output) = row_frame(&ctx, vec![], enabled, busy);
@@ -2148,7 +2376,11 @@ mod tests {
             egui::Shape::Rect(rect) if rect.rect.size() == Vec2::new(34.0, 22.0) => Some(rect.rect),
             _ => None,
         }).expect("the row renders a switch");
-        let pos = if switch { switch_rect.center() } else { egui::pos2(100.0, switch_rect.center().y) };
+        let pos = match control {
+            "switch" => switch_rect.center(),
+            "update" => egui::pos2(switch_rect.left() - ctx.style().spacing.item_spacing.x - 15.0, switch_rect.center().y),
+            _ => egui::pos2(100.0, switch_rect.center().y),
+        };
         row_frame(&ctx, vec![egui::Event::PointerMoved(pos)], enabled, busy);
         row_frame(&ctx, vec![egui::Event::PointerButton {
             pos, button: egui::PointerButton::Primary, pressed: true,
@@ -2162,17 +2394,100 @@ mod tests {
 
     #[test]
     fn installed_switch_click_changes_enabled_state_without_selecting_row() {
-        assert_eq!(row_click(true, false, true), (false, Some(false)));
-        assert_eq!(row_click(false, false, true), (false, Some(true)));
+        assert_eq!(row_click(true, false, "switch"), (false, Some(false), false));
+        assert_eq!(row_click(false, false, "switch"), (false, Some(true), false));
     }
 
     #[test]
     fn installed_row_click_still_selects_without_toggling() {
-        assert_eq!(row_click(true, false, false), (true, None));
+        assert_eq!(row_click(true, false, "row"), (true, None, false));
     }
 
     #[test]
     fn busy_switch_does_not_toggle_or_select_row() {
-        assert_eq!(row_click(true, true, true), (false, None));
+        assert_eq!(row_click(true, true, "switch"), (false, None, false));
+    }
+
+    #[test]
+    fn clicking_the_update_icon_does_not_select_the_row_or_toggle_the_mod() {
+        assert_eq!(row_click(true, false, "update"), (false, None, true));
+        assert_eq!(row_click(true, true, "update"), (false, None, false));
+    }
+
+    #[test]
+    fn mod_update_dialogs_require_confirmation_and_cancel_without_an_action() {
+        let mut state = UiState::default();
+        let catalog = [Package {
+            name: "Example".into(), full_name: "Author-Example".into(), owner: "Author".into(),
+            versions: vec![crate::catalog::PackageVersion {
+                version_number: "2.0.0".into(), is_active: true, ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        let updates: Vec<_> = (0..35).map(|index| ModUpdate {
+            full_name: if index == 0 { "Author-Example".into() } else { format!("Author-Example_{index}") },
+            name: format!("Example {index}"),
+            installed_version: "1.0.0".into(), latest_version: "2.0.0".into(),
+            versions: vec!["2.0.0".into()],
+        }).collect();
+        for language in [Language::En, Language::Ru] {
+            for bulk in [false, true] {
+                for confirm in [false, true] {
+                    let ctx = egui::Context::default();
+                    state.confirm_mod_updates = bulk;
+                    state.download = if bulk { None } else {
+                        Some(VersionDialog { package: "Author-Example".into(), version: "2.0.0".into(), updating: true })
+                    };
+                    let mut frame = |events| {
+                        let data = UiData {
+                            language, catalog: &catalog, installed: &[], mod_updates: &updates,
+                            game_path: "", status: "", busy: false, progress: None, error: None,
+                            readme: None, changelog: None, check_updates: true, available_update: None,
+                            update_download: None,
+                        };
+                        let mut actions = Vec::new();
+                        let output = ctx.run(egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(940.0, 620.0))),
+                            events, ..Default::default()
+                        }, |ctx| {
+                            state.configure(ctx);
+                            egui::CentralPanel::default().show(ctx, |_| {});
+                            if bulk {
+                                state.mod_updates_dialog(ctx, &data, &mut actions);
+                            } else {
+                                state.download_dialog(ctx, &data, &mut actions);
+                            }
+                        });
+                        (actions, output)
+                    };
+                    assert!(frame(vec![]).0.is_empty());
+                    let (_, output) = frame(vec![]);
+                    let label = if !confirm {
+                        language.text("Cancel", "Отмена")
+                    } else if bulk {
+                        language.text("Update all", "Обновить все")
+                    } else {
+                        language.text("Update with dependencies", "Обновить с зависимостями")
+                    };
+                    let button = modal_button(&output, label);
+                    assert!(button.max.y <= 620.0);
+                    let pos = button.center();
+                    frame(vec![egui::Event::PointerMoved(pos)]);
+                    let click = |pressed| egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                    };
+                    frame(vec![click(true)]);
+                    let (actions, _) = frame(vec![click(false)]);
+                    match (confirm, bulk, actions.as_slice()) {
+                        (false, _, []) | (true, true, [UiAction::UpdateAll]) => {},
+                        (true, false, [UiAction::UpdateMod { package, version }]) => {
+                            assert_eq!((package.as_str(), version.as_str()), ("Author-Example", "2.0.0"));
+                        }
+                        _ => panic!("Unexpected update action: {actions:?}"),
+                    }
+                    assert!(!state.confirm_mod_updates && state.download.is_none());
+                }
+            }
+        }
     }
 }
