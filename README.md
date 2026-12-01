@@ -65,7 +65,7 @@ R2MML supplies a verified macOS adaptation of **RoR2BepInExPack** for R2API Core
 
 When a mod's asset bundles reference custom scripts, R2MML registers their assemblies with Unity in a temporary game copy for the modded session. The ordinary game launches from your original application. [Unity compatibility](compatibility/unity/README.md)
 
-Starstorm 2 0.6.47 uses Moonstorm Shared Utils 2.6.3 or later. R2MML adapts its CombatDirector hooks at launch on verified older Risk2Mac 1.5.0 builds, including the Steam-integrated build. The installed Thunderstore package stays intact.
+Starstorm 2 versions 0.6.47 and 0.6.48 need Moonstorm Shared Utils 2.6.3 or later. R2MML adapts the CombatDirector hooks for 0.6.47 at launch on verified older Risk2Mac 1.5.0 builds, including the Steam-integrated build.
 
 The manager checks GitHub Releases at startup and periodically. Choose **Update** to download the universal DMG and restart with the new version at the same application path. Choose **Later** to defer the prompt, or **Don't remind me** to turn checks off. Re-enable them in **Settings**.
 

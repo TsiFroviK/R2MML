@@ -488,11 +488,12 @@ pub fn prepare_compatibility(
         }
     }
     if let Some(index) = state.installed.iter().position(|package| {
-        package.enabled && package.full_name == compat::STARSTORM && package.version == compat::STARSTORM_RELEASE
+        package.enabled && compat::needs_starstorm_msu(&package.full_name, &package.version)
     }) {
-        let mut dependencies = state.installed[index].dependencies.clone();
-        compat::add_dependencies(compat::STARSTORM, compat::STARSTORM_RELEASE, &mut dependencies);
-        if dependencies != state.installed[index].dependencies {
+        let selected = &state.installed[index];
+        let mut dependencies = selected.dependencies.clone();
+        compat::add_dependencies(&selected.full_name, &selected.version, &mut dependencies);
+        if dependencies != selected.dependencies {
             let (_, minimum) = dependency(compat::STARSTORM_MSU_DEPENDENCY)?;
             let available = state.installed.iter().any(|package| {
                 package.full_name == compat::STARSTORM_MSU
@@ -504,7 +505,7 @@ pub fn prepare_compatibility(
                 let package = catalog.iter().find(|package| package.full_name == compat::STARSTORM)
                     .context("Starstorm 2 is missing from the Thunderstore catalog")?;
                 return install_packages(
-                    package, compat::STARSTORM_RELEASE, &catalog, profile, cache, progress, state.installed[index].explicit,
+                    package, &selected.version, &catalog, profile, cache, progress, selected.explicit,
                 ).map(Some);
             }
             state.installed[index].dependencies = dependencies;
@@ -1022,6 +1023,83 @@ mod tests {
             BTreeMap::from([(compat::CORE, "5.4.0"), (compat::PACK, "1.50.0")]),
         );
         assert!(plan_install(&pack, "1.51.0", &catalog, dir.path()).is_err());
+    }
+
+    #[test]
+    fn starstorm_151_update_upgrades_an_installed_shared_utils() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut starstorm = package(
+            "Starstorm2",
+            &[("0.6.48", &["TeamMoonstorm-MoonstormSharedUtils-2.5.1"])],
+        );
+        starstorm.full_name = compat::STARSTORM.into();
+        let mut shared_utils = package("MoonstormSharedUtils", &[("2.5.1", &[]), ("2.6.3", &[])]);
+        shared_utils.full_name = compat::STARSTORM_MSU.into();
+        let previous = ProfileState {
+            installed: vec![InstalledMod {
+                full_name: compat::STARSTORM_MSU.into(),
+                version: "2.5.1".into(),
+                enabled: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        previous.save(dir.path()).unwrap();
+
+        let catalog = [starstorm.clone(), shared_utils];
+        let plan = plan_install(&starstorm, "0.6.48", &catalog, dir.path()).unwrap();
+        assert_eq!(
+            plan.packages
+                .iter()
+                .find(|item| item.package.full_name == compat::STARSTORM_MSU)
+                .unwrap()
+                .version
+                .version_number,
+            "2.6.3"
+        );
+    }
+
+    #[test]
+    fn starstorm_151_repairs_the_dependency_in_an_existing_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = ProfileState {
+            installed: vec![
+                InstalledMod {
+                    full_name: compat::STARSTORM.into(),
+                    version: "0.6.48".into(),
+                    enabled: true,
+                    dependencies: vec!["TeamMoonstorm-MoonstormSharedUtils-2.5.1".into()],
+                    ..Default::default()
+                },
+                InstalledMod {
+                    full_name: compat::STARSTORM_MSU.into(),
+                    version: "2.6.3".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        profile.save(dir.path()).unwrap();
+
+        let profile = prepare_compatibility(dir.path(), dir.path(), |_| {})
+            .unwrap()
+            .unwrap();
+        assert!(
+            profile
+                .installed
+                .iter()
+                .find(|mod_info| mod_info.full_name == compat::STARSTORM)
+                .unwrap()
+                .dependencies
+                .iter()
+                .any(|dependency| dependency == compat::STARSTORM_MSU_DEPENDENCY)
+        );
+        assert!(
+            prepare_compatibility(dir.path(), dir.path(), |_| {})
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

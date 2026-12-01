@@ -1,6 +1,6 @@
 [package]
 name = "r2mml"
-version = "0.1.11"
+version = "0.1.12"
 edition = "2024"
 rust-version = "1.88"
 description = "Risk2MacModLoader — a native macOS mod manager for Risk2Mac"
