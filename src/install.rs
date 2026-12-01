@@ -444,23 +444,11 @@ pub fn install(
     cache: &Path,
     progress: impl Fn(&str),
 ) -> Result<ProfileState> {
-    install_packages(package, version, catalog, profile, cache, progress, true)
-}
-
-fn install_packages(
-    package: &Package,
-    version: &str,
-    catalog: &[Package],
-    profile: &Path,
-    cache: &Path,
-    progress: impl Fn(&str),
-    mark_root_explicit: bool,
-) -> Result<ProfileState> {
     let state = ProfileState::load(profile)?;
     let root = select_release(package, version)?;
     let plan = plan_selected([root], catalog, &state)?;
     apply_plan(plan, state, profile, cache, progress, InstallMode::Install {
-        explicit_root: mark_root_explicit.then_some(package.full_name.as_str()),
+        explicit_root: &package.full_name,
     })
 }
 
@@ -490,7 +478,7 @@ pub fn update_mods(
 
 #[derive(Clone, Copy)]
 enum InstallMode<'a> {
-    Install { explicit_root: Option<&'a str> },
+    Install { explicit_root: &'a str },
     Update,
 }
 
@@ -538,7 +526,7 @@ fn apply_plan(
         let (enabled, explicit) = match mode {
             InstallMode::Install { explicit_root } => (
                 true,
-                explicit_root == Some(item.package.full_name.as_str()) || previous.is_some_and(|p| p.explicit),
+                explicit_root == item.package.full_name || previous.is_some_and(|p| p.explicit),
             ),
             InstallMode::Update => (
                 previous.is_some_and(|p| p.enabled),
@@ -602,43 +590,47 @@ fn enable_update_dependencies(state: &mut ProfileState) -> Result<()> {
     Ok(())
 }
 
-/// Backfill the Mac-specific dependency in profiles created by earlier releases.
-/// Existing profiles that already have the adapter need no catalog access.
+/// Add compatibility dependencies to profiles created by earlier releases.
+/// Fetch the catalog only if the profile needs to install a package.
 pub fn prepare_compatibility(
     profile: &Path,
     cache: &Path,
     progress: impl Fn(&str),
 ) -> Result<Option<ProfileState>> {
     let mut state = ProfileState::load(profile)?;
-    let core = state.installed.iter().position(|p| p.enabled && p.full_name == compat::CORE);
-    let pack = state.installed.iter().position(|p| p.full_name == compat::PACK);
     let mut changed = false;
-    if let Some(index) = core {
-        let mut dependencies = state.installed[index].dependencies.clone();
-        compat::add_dependencies(compat::CORE, &state.installed[index].version, &mut dependencies);
-        if dependencies != state.installed[index].dependencies {
-            let (_, minimum) = dependency(compat::PACK_DEPENDENCY)?;
-            let usable = pack.is_some_and(|i| {
-                let p = &state.installed[i];
-                (p.enabled || state.disabled_dependency_overrides.contains(compat::PACK))
-                    && compat::can_adapt(&p.full_name, &p.version)
-                    && Version::parse(&p.version).is_ok_and(|v| v >= minimum)
+    let mut roots = Vec::new();
+    for index in 0..state.installed.len() {
+        let selected = &state.installed[index];
+        if !selected.enabled {
+            continue;
+        }
+        let mut required = Vec::new();
+        compat::add_dependencies(&selected.full_name, &selected.version, &mut required);
+        let mut missing_metadata = Vec::new();
+        let mut needs_install = false;
+        for requirement in required {
+            let (name, minimum) = dependency(&requirement)?;
+            let available = state.installed.iter().any(|package| {
+                package.full_name == name
+                    && (package.enabled || state.disabled_dependency_overrides.contains(&name))
+                    && compat::can_adapt(&package.full_name, &package.version)
+                    && Version::parse(&package.version).is_ok_and(|version| version >= minimum)
             });
-            if !usable {
-                let catalog = crate::catalog::fetch_catalog(cache)?;
-                let package = catalog.iter().find(|p| p.full_name == compat::CORE)
-                    .context("R2API Core is missing from the Thunderstore catalog")?;
-                return install_packages(
-                    package, &state.installed[index].version, &catalog, profile, cache, progress, false,
-                ).map(Some);
+            needs_install |= !available;
+            if !selected.dependencies.contains(&requirement) {
+                missing_metadata.push(requirement);
             }
-            state.installed[index].dependencies = dependencies;
+        }
+        if needs_install {
+            roots.push((selected.full_name.clone(), selected.version.clone()));
+        } else if !missing_metadata.is_empty() {
+            state.installed[index].dependencies.extend(missing_metadata);
             changed = true;
         }
     }
-    if let Some(index) = pack {
-        let package = &mut state.installed[index];
-        if package.enabled && !is_adapted(package) {
+    if let Some(package) = state.installed.iter_mut().find(|p| p.enabled && p.full_name == compat::PACK) {
+        if !is_adapted(package) {
             let source = profile.join("packages")
                 .join(format!("{}-{}", package.full_name, package.version));
             compat::prepare_pack(profile, &source, &package.version)?;
@@ -646,30 +638,16 @@ pub fn prepare_compatibility(
             changed = true;
         }
     }
-    if let Some(index) = state.installed.iter().position(|package| {
-        package.enabled && compat::needs_starstorm_msu(&package.full_name, &package.version)
-    }) {
-        let selected = &state.installed[index];
-        let mut dependencies = selected.dependencies.clone();
-        compat::add_dependencies(&selected.full_name, &selected.version, &mut dependencies);
-        if dependencies != selected.dependencies {
-            let (_, minimum) = dependency(compat::STARSTORM_MSU_DEPENDENCY)?;
-            let available = state.installed.iter().any(|package| {
-                package.full_name == compat::STARSTORM_MSU
-                    && (package.enabled || state.disabled_dependency_overrides.contains(compat::STARSTORM_MSU))
-                    && Version::parse(&package.version).is_ok_and(|version| version >= minimum)
-            });
-            if !available {
-                let catalog = crate::catalog::fetch_catalog(cache)?;
-                let package = catalog.iter().find(|package| package.full_name == compat::STARSTORM)
-                    .context("Starstorm 2 is missing from the Thunderstore catalog")?;
-                return install_packages(
-                    package, &selected.version, &catalog, profile, cache, progress, selected.explicit,
-                ).map(Some);
-            }
-            state.installed[index].dependencies = dependencies;
-            changed = true;
+    if !roots.is_empty() {
+        let catalog = crate::catalog::fetch_catalog(cache)?;
+        let mut selected = Vec::new();
+        for (name, version) in roots {
+            let package = catalog.iter().find(|package| package.full_name == name)
+                .with_context(|| format!("{name} is missing from the Thunderstore catalog"))?;
+            selected.push(select_release(package, &version)?);
         }
+        let plan = plan_selected(selected, &catalog, &state)?;
+        return apply_plan(plan, state, profile, cache, progress, InstallMode::Update).map(Some);
     }
     if changed {
         validate_enabled_dependencies(&state)?;
@@ -1259,6 +1237,52 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn quality_087_installs_miscfixes_and_repairs_existing_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let mut quality = package("Quality", &[("0.8.7", &[]), ("0.8.6", &[])]);
+        quality.full_name = compat::QUALITY.into();
+        let mut miscfixes = package("MiscFixes", &[("1.6.2", &[])]);
+        miscfixes.full_name = "score-MiscFixes".into();
+        let catalog = [quality.clone(), miscfixes];
+        assert_eq!(plan_install(&quality, "0.8.6", &catalog, path).unwrap().packages.len(), 1);
+        let plan = plan_install(&quality, "0.8.7", &catalog, path).unwrap();
+        assert!(plan.packages.iter().any(|entry| entry.package.full_name == "score-MiscFixes"));
+
+        let previous = ProfileState {
+            installed: vec![InstalledMod {
+                full_name: compat::QUALITY.into(),
+                version: "0.8.7".into(),
+                enabled: true,
+                explicit: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        previous.save(path).unwrap();
+        fs::write(path.join("riskofrain2-catalog.json"), serde_json::to_vec(&catalog).unwrap()).unwrap();
+        for release in ["Test-Quality-0.8.7", "Test-MiscFixes-1.6.2"] {
+            let ready = path.join("packages").join(release);
+            fs::create_dir_all(&ready).unwrap();
+            fs::write(ready.join(".r2mml-complete"), release).unwrap();
+        }
+        let mut repaired = prepare_compatibility(path, path, |_| {}).unwrap().unwrap();
+        let quality = repaired.installed.iter().find(|mod_info| mod_info.full_name == compat::QUALITY).unwrap();
+        assert!(quality.explicit && quality.enabled);
+        assert_eq!(quality.dependencies, [compat::QUALITY_DEPENDENCY]);
+        let miscfixes = repaired.installed.iter().find(|mod_info| mod_info.full_name == "score-MiscFixes").unwrap();
+        assert!(miscfixes.enabled && !miscfixes.explicit);
+        assert!(prepare_compatibility(path, path, |_| {}).unwrap().is_none());
+
+        repaired.installed.retain(|mod_info| mod_info.full_name != "score-MiscFixes");
+        repaired.save(path).unwrap();
+        let repaired = prepare_compatibility(path, path, |_| {}).unwrap().unwrap();
+        assert!(repaired.installed.iter().any(|mod_info| {
+            mod_info.full_name == "score-MiscFixes" && mod_info.version == "1.6.2" && mod_info.enabled
+        }));
     }
 
     #[test]

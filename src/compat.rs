@@ -12,8 +12,11 @@ pub(super) const PACK_DEPENDENCY: &str = "RiskofThunder-RoR2BepInExPack-1.50.0";
 pub(super) const ADAPTER: &str = "ror2bepinexpack-darwin-1";
 pub(super) const DLL: &str = "plugins/RoR2BepInExPack/RoR2BepInExPack.dll";
 pub(super) const STARSTORM: &str = "TeamMoonstorm-Starstorm2";
+#[cfg(test)]
 pub(super) const STARSTORM_MSU: &str = "TeamMoonstorm-MoonstormSharedUtils";
 pub(super) const STARSTORM_MSU_DEPENDENCY: &str = "TeamMoonstorm-MoonstormSharedUtils-2.6.3";
+pub(super) const QUALITY: &str = "Goorakh-Quality";
+pub(super) const QUALITY_DEPENDENCY: &str = "score-MiscFixes-1.6.2";
 
 struct Recipe {
     version: &'static str,
@@ -88,9 +91,14 @@ pub(super) fn add_dependencies(name: &str, version: &str, dependencies: &mut Vec
     {
         dependencies.push(STARSTORM_MSU_DEPENDENCY.into());
     }
+    // Quality 0.8.7 declares the MiscFixes BepInEx dependency in its DLL
+    // and omits the corresponding package from its Thunderstore manifest.
+    if name == QUALITY && version == "0.8.7" && !dependencies.iter().any(|d| d == QUALITY_DEPENDENCY) {
+        dependencies.push(QUALITY_DEPENDENCY.into());
+    }
 }
 
-pub(super) fn needs_starstorm_msu(name: &str, version: &str) -> bool {
+fn needs_starstorm_msu(name: &str, version: &str) -> bool {
     name == STARSTORM && matches!(version, "0.6.47" | "0.6.48")
 }
 
