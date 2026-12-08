@@ -69,7 +69,7 @@ When a mod's asset bundles reference custom scripts, R2MML registers their assem
 
 Starstorm 2 versions 0.6.47 and 0.6.48 need Moonstorm Shared Utils 2.6.3 or later. R2MML adapts the CombatDirector hooks for 0.6.47 at launch on verified older Risk2Mac 1.5.0 builds, including the Steam-integrated build.
 
-R2MML installs MiscFixes for Quality 0.8.7, whose Thunderstore manifest omits the dependency.
+R2MML installs MiscFixes for Quality 0.8.7 and 0.8.8 because both releases omit it from their Thunderstore manifests.
 
 The manager checks GitHub Releases at startup and periodically. Choose **Update** to download the universal DMG and restart with the new version at the same application path. Choose **Later** to defer the prompt, or **Don't remind me** to turn checks off. Re-enable them in **Settings**.
 

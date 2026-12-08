@@ -1240,22 +1240,24 @@ mod tests {
     }
 
     #[test]
-    fn quality_087_installs_miscfixes_and_repairs_existing_profiles() {
+    fn quality_installs_miscfixes_and_repairs_existing_profiles() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
-        let mut quality = package("Quality", &[("0.8.7", &[]), ("0.8.6", &[])]);
+        let mut quality = package("Quality", &[("0.8.8", &[]), ("0.8.7", &[]), ("0.8.6", &[])]);
         quality.full_name = compat::QUALITY.into();
         let mut miscfixes = package("MiscFixes", &[("1.6.2", &[])]);
         miscfixes.full_name = "score-MiscFixes".into();
         let catalog = [quality.clone(), miscfixes];
         assert_eq!(plan_install(&quality, "0.8.6", &catalog, path).unwrap().packages.len(), 1);
-        let plan = plan_install(&quality, "0.8.7", &catalog, path).unwrap();
-        assert!(plan.packages.iter().any(|entry| entry.package.full_name == "score-MiscFixes"));
+        for version in ["0.8.7", "0.8.8"] {
+            let plan = plan_install(&quality, version, &catalog, path).unwrap();
+            assert!(plan.packages.iter().any(|entry| entry.package.full_name == "score-MiscFixes"));
+        }
 
         let previous = ProfileState {
             installed: vec![InstalledMod {
                 full_name: compat::QUALITY.into(),
-                version: "0.8.7".into(),
+                version: "0.8.8".into(),
                 enabled: true,
                 explicit: true,
                 ..Default::default()
@@ -1264,7 +1266,7 @@ mod tests {
         };
         previous.save(path).unwrap();
         fs::write(path.join("riskofrain2-catalog.json"), serde_json::to_vec(&catalog).unwrap()).unwrap();
-        for release in ["Test-Quality-0.8.7", "Test-MiscFixes-1.6.2"] {
+        for release in ["Test-Quality-0.8.8", "Test-MiscFixes-1.6.2"] {
             let ready = path.join("packages").join(release);
             fs::create_dir_all(&ready).unwrap();
             fs::write(ready.join(".r2mml-complete"), release).unwrap();

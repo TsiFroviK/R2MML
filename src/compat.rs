@@ -91,9 +91,11 @@ pub(super) fn add_dependencies(name: &str, version: &str, dependencies: &mut Vec
     {
         dependencies.push(STARSTORM_MSU_DEPENDENCY.into());
     }
-    // Quality 0.8.7 declares the MiscFixes BepInEx dependency in its DLL
-    // and omits the corresponding package from its Thunderstore manifest.
-    if name == QUALITY && version == "0.8.7" && !dependencies.iter().any(|d| d == QUALITY_DEPENDENCY) {
+    // Both releases declare MiscFixes in their DLL but omit it on Thunderstore.
+    if name == QUALITY
+        && matches!(version, "0.8.7" | "0.8.8")
+        && !dependencies.iter().any(|d| d == QUALITY_DEPENDENCY)
+    {
         dependencies.push(QUALITY_DEPENDENCY.into());
     }
 }
